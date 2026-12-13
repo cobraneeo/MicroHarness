@@ -7,6 +7,7 @@ import {
   AgentStatus,
   AppModeInfo,
   AppSettings,
+  BrowserState,
   ClientConfigResult,
   ClientsStatus,
   DownloadTask,
@@ -24,10 +25,14 @@ import {
   MCPServerConfig,
   ModelFolder,
   ModelPreset,
+  PermissionDecision,
+  PermissionRequestEvent,
   ServerState,
+  SkillEntry,
   SystemInfo,
   TelemetrySnapshot,
   UpdateState,
+  UploadedImage,
 } from './types'
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -239,6 +244,8 @@ export const api = {
   agentListTools: () =>
     request<{
       core_tools: Array<{ name: string; description: string; source: string }>
+      skill_tools?: Array<{ name: string; description: string; source: string }>
+      browser_tools?: Array<{ name: string; description: string; source: string }>
       mcp_tools: Array<{ qualified_name: string; server_name: string; tool_name: string; description: string }>
       warnings: string[]
       total: number
@@ -250,12 +257,71 @@ export const api = {
       body: JSON.stringify({ title, workspace }),
     }),
   agentGetSession: (id: string) => request<AgentSession>(`/api/agent/sessions/${id}`),
+  agentRenameSession: (id: string, title: string) =>
+    request<AgentSession>(`/api/agent/sessions/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
   agentDeleteSession: (id: string) =>
     request<{ deleted: boolean }>(`/api/agent/sessions/${id}`, { method: 'DELETE' }),
   agentCompactSession: (id: string) =>
     request<AgentSession>(`/api/agent/sessions/${id}/compact`, { method: 'POST' }),
   agentAbortSession: (id: string) =>
     request<{ aborted: boolean }>(`/api/agent/sessions/${id}/abort`, { method: 'POST' }),
+
+  agentListPendingPermissions: (sessionId?: string) =>
+    request<PermissionRequestEvent[]>(
+      `/api/agent/permissions/pending${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`,
+    ),
+  agentRespondPermission: (requestId: string, decision: PermissionDecision, reason = '') =>
+    request<{ resolved: boolean }>(`/api/agent/permissions/${encodeURIComponent(requestId)}/respond`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, reason }),
+    }),
+  agentGetSessionPermissions: (sessionId: string) =>
+    request<{ allows: string[] }>(`/api/agent/sessions/${encodeURIComponent(sessionId)}/permissions`),
+  agentClearSessionPermissions: (sessionId: string) =>
+    request<{ cleared: boolean }>(`/api/agent/sessions/${encodeURIComponent(sessionId)}/permissions`, {
+      method: 'DELETE',
+    }),
+
+  agentListSkills: (workspace?: string) =>
+    request<SkillEntry[]>(`/api/agent/skills${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ''}`),
+  agentSaveSkill: (
+    name: string,
+    body: {
+      description: string
+      content: string
+      enabled: boolean
+      tags: string[]
+      scope: 'global' | 'workspace'
+      workspace?: string
+    },
+  ) =>
+    request<SkillEntry>(`/api/agent/skills/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  agentDeleteSkill: (name: string, scope: 'global' | 'workspace' = 'global', workspace = '') => {
+    const params = new URLSearchParams({ scope })
+    if (workspace) params.set('workspace', workspace)
+    return request<{ deleted: boolean }>(`/api/agent/skills/${encodeURIComponent(name)}?${params.toString()}`, {
+      method: 'DELETE',
+    })
+  },
+
+  agentBrowserState: () => request<BrowserState>('/api/agent/browser/state'),
+  agentBrowserAction: (body: Record<string, unknown>) =>
+    request<{ ok: boolean; output: string; screenshot_url: string; state: BrowserState }>('/api/agent/browser/action', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  agentUploadImage: (filename: string, data_base64: string, mime: string) =>
+    request<UploadedImage>('/api/agent/uploads', {
+      method: 'POST',
+      body: JSON.stringify({ filename, data_base64, mime }),
+    }),
 
   getUpdateStatus: () => request<UpdateState>('/api/updates/status'),
   checkUpdates: () => request<UpdateState>('/api/updates/check', { method: 'POST' }),
