@@ -34,6 +34,8 @@ import { api } from '../api'
 import { BrowserPanel } from '../components/BrowserPanel'
 import { FileBrowserModal } from '../components/FileBrowserModal'
 import { MarkdownView } from '../components/MarkdownView'
+import { InjectedMessage, StrictOptions, StrictPhaseBar, StrictState } from '../ck/StrictOptions'
+import { ChatContextBar } from '../ck/selectors'
 import {
   AIProviderInfo,
   AgentConfig,
@@ -60,6 +62,10 @@ interface AgentPageProps {
   standalone?: boolean
   embedded?: boolean
   updateBase?: string
+  /** Opens this session in the chat (e.g. one the Context Kernel page created on a project); `nonce` repeats it. */
+  openSessionRequest?: { id: string; nonce: number } | null
+  /** «Crear proyecto con esta carpeta» from the chat's Context Kernel selector. */
+  onCreateProject?: (path: string) => unknown
 }
 
 type AgentSubTab = 'chat' | 'providers' | 'prompts' | 'skills' | 'mcp' | 'options'
@@ -78,6 +84,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({
   standalone = false,
   embedded = false,
   updateBase = '/api/updates',
+  openSessionRequest = null,
+  onCreateProject,
 }) => {
   const [subTab, setSubTab] = useState<AgentSubTab>('chat')
   const [status, setStatus] = useState<AgentStatus | null>(null)
@@ -89,6 +97,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
     api_key: '',
     model: '',
     api_format: null,
+    local_engine: false,
   })
   const [providerKeyMask, setProviderKeyMask] = useState('')
   const [discoveredModelsByProvider, setDiscoveredModelsByProvider] = useState<Record<string, string[]>>({})
@@ -147,6 +156,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
   const [streaming, setStreaming] = useState(false)
   const [currentStepLabel, setCurrentStepLabel] = useState('')
   const [liveItems, setLiveItems] = useState<LiveStepItem[]>([])
+  const [strictState, setStrictState] = useState<StrictState | null>(null)
   const [turnStats, setTurnStats] = useState<{ ttft_ms: number; decode_tps: number; prompt_tokens: number; output_tokens: number } | null>(null)
   const [feedback, setFeedback] = useState('')
   const [browseWorkspaceOpen, setBrowseWorkspaceOpen] = useState(false)
@@ -190,6 +200,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
       api_key: '',
       model: uCfg?.model ?? pMeta?.default_model ?? '',
       api_format: uCfg?.api_format ?? pMeta?.api_format ?? 'openai',
+      local_engine: !!uCfg?.local_engine,
     })
     setProviderKeyMask(uCfg?.api_key || '')
     setPrompts(pr)
@@ -218,6 +229,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
       api_key: '',
       model: existing?.model || '',
       api_format: existing?.api_format || p.api_format,
+      local_engine: !!existing?.local_engine,
     })
     setProviderKeyMask(existing?.api_key || '')
   }
@@ -325,7 +337,16 @@ export const AgentPage: React.FC<AgentPageProps> = ({
     const s = await api.agentGetSession(id)
     setActiveSession(s)
     setLiveItems([])
+    setStrictState(null)
   }
+
+  useEffect(() => {
+    if (!openSessionRequest) return
+    setSubTab('chat')
+    handleSelectSession(openSessionRequest.id).catch(() => {})
+    api.agentListSessions().then(setSessions).catch(() => {})
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openSessionRequest?.nonce])
 
   const handleDeleteSession = async (id: string) => {
     await api.agentDeleteSession(id)
@@ -557,6 +578,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({
             } else if (t === 'browser_update' && ev.state) {
               setBrowserState(ev.state as BrowserState)
               setBrowserPanelOpen(true)
+            } else if (t === 'strict_state') {
+              setStrictState(ev as unknown as StrictState)
             } else if (t === 'info') {
               setLiveItems((prev) => [...prev, { kind: 'info', text: ev.message || '' }])
             } else if (t === 'tool_call') {
@@ -902,6 +925,9 @@ export const AgentPage: React.FC<AgentPageProps> = ({
               ) : (
                 <>
                   {activeSession?.messages.map((m, idx) => {
+                    if (m.role === 'user' && m.injected) {
+                      return <InjectedMessage key={idx} content={m.content || ''} />
+                    }
                     if (m.role === 'user') {
                       return (
                         <div key={idx} className="msg-bubble user">
@@ -1207,6 +1233,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({
             )}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 }}>
+              {activeSession ? <ChatContextBar sessionId={activeSession.id} onCreateProject={onCreateProject} /> : null}
+              {config?.strict_mode ? <StrictPhaseBar state={strictState} /> : null}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, color: 'var(--text-muted)' }}>
                 <span className="mono">{currentStepLabel || `Workspace: ${activeSession?.workspace || config?.workspace_dir || '.'}`}</span>
                 {turnStats && (
@@ -1500,6 +1528,17 @@ export const AgentPage: React.FC<AgentPageProps> = ({
                     <option value="anthropic">Anthropic Claude (/v1/messages)</option>
                   </select>
                 </div>
+                <label
+                  className="toggle-row"
+                  title="Márcalo sólo si la URL es el propio motor de inferencia en este equipo (llama.cpp, vLLM, Ollama…), no un proxy como LiteLLM que pueda reenviar a la nube. Sin esto una sesión confidencial (NDA) sólo acepta el router de OmniLLm."
+                >
+                  <input
+                    type="checkbox"
+                    checked={!!providerForm.local_engine}
+                    onChange={(e) => setProviderForm((p) => ({ ...p, local_engine: e.target.checked }))}
+                  />
+                  <span>El endpoint es un motor local, no un proxy (válido para sesiones confidenciales)</span>
+                </label>
               </div>
             </div>
           )}
@@ -1849,6 +1888,14 @@ export const AgentPage: React.FC<AgentPageProps> = ({
                   </div>
                 )}
 
+                {status?.ck_engine?.managed && (
+                  <div className="pill info" style={{ marginBottom: 10 }}>
+                    {status.ck_engine.in_use
+                      ? `«${status.ck_engine.server_name}» usa el motor de Context Kernel de la Plataforma (${status.ck_engine.url}); la configuración de abajo con ese nombre no se usa.`
+                      : `La sesión es confidencial: «${status.ck_engine.server_name}» usa el motor configurado abajo, no el de la Plataforma (que no es confidencial).`}
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   {mcpServers.map((srv) => (
                     <div
@@ -2105,6 +2152,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({
             </div>
           </div>
         </div>
+
+        <StrictOptions config={config} onChange={setConfig} />
 
         <div className="card" style={{ marginTop: 14 }}>
           <div className="card-header">
