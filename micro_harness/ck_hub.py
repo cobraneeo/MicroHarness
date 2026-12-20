@@ -642,11 +642,18 @@ def create_ck_hub_router(
             if is_local_only(method, pathname):
                 return _json(403, {"error": LOCAL_ONLY_ERROR})
             return _json(403, {"error": f"Ruta del hub no permitida: {method} {pathname}"})
-        await hub.ensure()
         body = None
         if method != "GET":
             raw = await request.body()
             body = raw if raw else b"{}"
+        if method == "POST" and pathname.endswith("/ingest") and not local:
+            try:
+                data = json.loads(body)
+            except ValueError:
+                return _json(400, {"error": "Cuerpo JSON inválido."})
+            if isinstance(data, dict) and data.get("llm"):
+                return _json(403, {"error": LOCAL_ONLY_ERROR})
+        await hub.ensure()
         try:
             async with hub.client() as c:
                 res = await c.request(
