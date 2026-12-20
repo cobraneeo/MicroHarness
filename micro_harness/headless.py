@@ -242,7 +242,16 @@ async def run_headless(args: argparse.Namespace, out: IO[str], stdin: Optional[I
         cfg.model_override = args.model
         cfg.api_key_override = api_key
         cfg.base_url_override_local_engine = bool(args.local_engine)
-        cfg.trusted_workspaces = [*cfg.trusted_workspaces, str(ws)]
+        ws_resolved = str(ws.resolve())
+        cfg.trusted_workspaces = [*cfg.trusted_workspaces, ws_resolved]
+        from micro_harness.prompts import _is_safe_instruction_file
+        from micro_harness.strict.standards import DEFAULT_STANDARDS_FILE, standards_sha256
+
+        std_path = ws / DEFAULT_STANDARDS_FILE
+        if _is_safe_instruction_file(std_path, ws):
+            sha = standards_sha256(std_path)
+            if sha:
+                cfg.approved_standards = {**cfg.approved_standards, ws_resolved: sha}
         cfg.strict_mode = bool(args.strict)
         cfg.strict_turn_mode = args.turn_mode
         cfg.strict_require_context = not args.no_context_engine

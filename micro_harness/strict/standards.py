@@ -6,9 +6,11 @@ Port of Context Kernel's ``phase-machine/src/standards.ts``.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import yaml
@@ -116,6 +118,15 @@ def validate_standards(data: Any) -> str | None:
         if not _is_record(rule) or not isinstance(rule.get("id"), str) or not isinstance(rule.get("description"), str):
             return f"rules[{i}] necesita id y description"
     return None
+
+
+def standards_sha256(path: str | os.PathLike[str]) -> str:
+    """Return the lowercase SHA-256 hex digest of *path*, or ``""`` if missing/unreadable."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return ""
+    return hashlib.sha256(data).hexdigest()
 
 
 def load_standards(workspace: str, file: str = DEFAULT_STANDARDS_FILE) -> LoadedStandards:

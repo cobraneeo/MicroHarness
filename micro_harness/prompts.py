@@ -101,14 +101,53 @@ def _is_safe_instruction_file(path: Path, ws_root: Path) -> bool:
     return True
 
 
-def find_project_instruction_files(workspace: Path, *, include_skills: bool = True) -> list[Path]:
-    """Return existing instruction files (`AGENTS.md`, `CLAUDE.md`, `.pi/SYSTEM.md`, workspace skills)."""
+def _collect_safe_tree_files(root_dir: Path, ws_exp: Path, ws_res: Path) -> list[Path]:
+    """Walk *root_dir* without following symlinks and return safe non-empty regular files."""
+    collected: list[Path] = []
+    try:
+        if root_dir.is_symlink() or not root_dir.exists() or not root_dir.is_dir():
+            return collected
+        if not root_dir.resolve().is_relative_to(ws_res):
+            return collected
+        for current, dirnames, filenames in os.walk(root_dir, followlinks=False):
+            cur_path = Path(current)
+            # Prune symlinks or directories escaping workspace
+            safe_dirs: list[str] = []
+            for d in sorted(dirnames, key=str.lower):
+                dp = cur_path / d
+                try:
+                    if not dp.is_symlink() and dp.resolve().is_relative_to(ws_res):
+                        safe_dirs.append(d)
+                except OSError:
+                    continue
+            dirnames[:] = safe_dirs
+            for fn in sorted(filenames, key=str.lower):
+                fp = cur_path / fn
+                try:
+                    if _is_safe_instruction_file(fp, ws_exp) and fp.read_text(encoding="utf-8", errors="replace").strip():
+                        collected.append(fp)
+                except OSError:
+                    continue
+    except OSError:
+        return collected
+    return collected
+
+
+def find_project_instruction_files(
+    workspace: Path,
+    *,
+    include_skills: bool = True,
+    include_governance: bool = True,
+) -> list[Path]:
+    """Return existing instruction/governance files (`AGENTS.md`, `CLAUDE.md`, `.pi/SYSTEM.md`, skills, `ck-standards.yml`, `openspec/`)."""
     ws_exp = workspace.expanduser()
     candidates = [
         ws_exp / "AGENTS.md",
         ws_exp / "CLAUDE.md",
         ws_exp / ".pi" / "SYSTEM.md",
     ]
+    if include_governance:
+        candidates.append(ws_exp / "ck-standards.yml")
     found: list[Path] = []
     for path in candidates:
         try:
@@ -119,11 +158,15 @@ def find_project_instruction_files(workspace: Path, *, include_skills: bool = Tr
         except OSError:
             continue
 
-    if include_skills:
+    try:
+        ws_res = ws_exp.resolve()
+    except OSError:
+        ws_res = None
+
+    if include_skills and ws_res is not None:
         dot_dir = ws_exp / ".microharness"
         skills_dir = dot_dir / "skills"
         try:
-            ws_res = ws_exp.resolve()
             if (
                 not dot_dir.is_symlink()
                 and not skills_dir.is_symlink()
@@ -139,13 +182,16 @@ def find_project_instruction_files(workspace: Path, *, include_skills: bool = Tr
                         found.append(sf)
         except OSError:
             pass
+
+    if include_governance and ws_res is not None:
+        found.extend(_collect_safe_tree_files(ws_exp / "openspec", ws_exp, ws_res))
     return found
 
 
 def load_project_instructions(workspace: Path) -> str:
     """Load AGENTS.md / CLAUDE.md / .pi/SYSTEM.md from workspace if present."""
     sections: list[str] = []
-    for path in find_project_instruction_files(workspace, include_skills=False):
+    for path in find_project_instruction_files(workspace, include_skills=False, include_governance=False):
         try:
             text = path.read_text(encoding="utf-8", errors="replace").strip()
             if text:
