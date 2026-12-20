@@ -44,7 +44,7 @@ from micro_harness.permissions import (
     PermissionMode,
     classify_tool_action,
 )
-from micro_harness.prompts import PromptStore, find_project_instruction_files
+from micro_harness.prompts import PromptStore, _is_safe_instruction_file, find_project_instruction_files
 from micro_harness.providers import ProviderUserConfig, get_provider_info
 from micro_harness.secrets import (
     CLEAR_SECRET_SENTINEL,
@@ -57,6 +57,7 @@ from micro_harness.secrets import (
 from micro_harness.sessions import AgentSession, SessionStore, stamp_message
 from micro_harness.skills import SKILL_TOOL_SCHEMA, SkillStore, execute_skill_tool
 from micro_harness.strict.service import StrictConfig, StrictHarness, mcp_tool_prefix
+from micro_harness.strict.standards import DEFAULT_STANDARDS_FILE, standards_sha256
 from micro_harness.strict.verification import CheckCommandHook, VerificationCheck
 from micro_harness.tools import CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
 
@@ -209,6 +210,8 @@ class AgentConfig(BaseModel):
         default_factory=lambda: {"bash": "ask", "write": "ask", "edit": "ask"}
     )
     trusted_workspaces: list[str] = Field(default_factory=list)
+    # Resolved workspace path -> SHA-256 hex digest of approved ck-standards.yml.
+    approved_standards: dict[str, str] = Field(default_factory=dict)
     # Strict governed mode (Context Kernel): phases, context gate, technical profile, requirements, budget and audit.
     strict_mode: bool = False
     # «auto» classifies each turn as a read-only query or a change (`/consulta`, `/cambio` prefixes).
@@ -217,7 +220,7 @@ class AgentConfig(BaseModel):
     strict_checks: list[dict[str, Any]] = Field(default_factory=list)
     # The checks' environment: «inherit» the service's, or «minimal», only an allowlist (PATH, HOME, locale, temp
     # folders, uv's caches…: `strict.verification.minimal_check_env`) so no key or token of the service reaches them.
-    strict_check_env: Literal["inherit", "minimal"] = "inherit"
+    strict_check_env: Literal["inherit", "minimal"] = "minimal"
     # Trusted maximum scope a plan may edit (empty: the plan decides).
     strict_allowed_scope: list[str] = Field(default_factory=list)
     # False runs the strict cycle without the Context Kernel engine: no initial context and plans without cited notes,
@@ -1010,7 +1013,15 @@ class AgentHarness:
             for t in cfg.trusted_workspaces
             if str(t).strip()
         }
-        trusted = ws_resolved in trusted_norm
+        std_path = ws_resolved_path / DEFAULT_STANDARDS_FILE
+        standards_sha = (
+            standards_sha256(std_path)
+            if ws_resolved_path.exists() and _is_safe_instruction_file(std_path, ws_resolved_path)
+            else ""
+        )
+        approved_sha = cfg.approved_standards.get(ws_resolved, "")
+        standards_approved = (not standards_sha) or (approved_sha == standards_sha)
+        trusted = (ws_resolved in trusted_norm) and standards_approved
         has_instructions = len(instr_files) > 0
         return {
             "workspace": ws_resolved,
@@ -1018,6 +1029,8 @@ class AgentHarness:
             "instruction_files": instr_files,
             "trusted": trusted,
             "requires_confirmation": has_instructions and not trusted,
+            "standards_sha": standards_sha,
+            "standards_approved": standards_approved,
         }
 
     def trust_workspace(self, workspace: str, trusted: bool = True) -> dict[str, Any]:
@@ -1031,11 +1044,23 @@ class AgentHarness:
             for t in cfg.trusted_workspaces
             if str(t).strip()
         ]
+        ws_path = Path(ws_resolved)
+        std_path = ws_path / DEFAULT_STANDARDS_FILE
         if trusted:
             if ws_resolved and ws_resolved not in existing:
                 existing.append(ws_resolved)
+            sha = (
+                standards_sha256(std_path)
+                if ws_path.exists() and _is_safe_instruction_file(std_path, ws_path)
+                else ""
+            )
+            if sha:
+                cfg.approved_standards[ws_resolved] = sha
+            else:
+                cfg.approved_standards.pop(ws_resolved, None)
         else:
             existing = [t for t in existing if t != ws_resolved]
+            cfg.approved_standards.pop(ws_resolved, None)
         cfg.trusted_workspaces = existing
         self.save_config(cfg)
         return self.get_workspace_trust(ws_resolved)
@@ -1840,6 +1865,11 @@ class AgentHarness:
             system_prompt = f"{system_prompt}\n\n{ext_text}"
         strict_text = ""
         if strict is not None:
+            strict.set_checks_trust(
+                session_id,
+                trusted=bool(trust_info["trusted"]),
+                approved_sha=cfg.approved_standards.get(trust_info["workspace"], ""),
+            )
             strict_text = strict.system_prompt(session_id, str(ws_path), turn_mode=turn_mode)
             if strict_text:
                 system_prompt = f"{system_prompt}\n\n{strict_text}"
@@ -2099,6 +2129,12 @@ class AgentHarness:
                             ok = False
                             output = strict_denial
                         elif strict is not None and strict.is_phase_tool(fn_name):
+                            live_trust = self.get_workspace_trust(str(ws_path))
+                            strict.set_checks_trust(
+                                session_id,
+                                trusted=bool(live_trust["trusted"]),
+                                approved_sha=live_cfg.approved_standards.get(live_trust["workspace"], ""),
+                            )
                             tool_images = []
                             screenshot_url = ""
                             ok, output = await strict.execute_phase_tool(

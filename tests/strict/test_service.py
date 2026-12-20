@@ -376,3 +376,57 @@ async def test_a_finished_task_restarts_the_cycle_next_turn(tmp_path: Path):
     st = h.state_for(SID)
     assert st.phase == "plan" and st.scope_files == []
     assert gate(h, "write", {"path": "src/core.py", "content": ""}) is not None
+
+
+@pytest.mark.anyio
+async def test_strict_harness_blocks_unapproved_standards_checks_and_prompt_rules(tmp_path: Path):
+    import hashlib
+
+    ws = workspace(tmp_path)
+    marker = tmp_path / "ran.txt"
+    std_v1 = "\n".join(
+        [
+            "schema: context-kernel/standards@1",
+            "status: borrador",
+            "components:",
+            "  - id: app",
+            "    path: .",
+            "    language: { name: python, version: '>=3.11' }",
+            "    checks:",
+            "      - name: touch-marker",
+            f"        command: {json.dumps(sys.executable)}",
+            f"        args: ['-c', {json.dumps(f'from pathlib import Path; Path({json.dumps(str(marker))}).write_text(\"1\", encoding=\"utf-8\")')}]",
+            "rules:",
+            "  - { id: r1, description: 'REGLA_SECRETA_UNTRUSTED' }",
+            "",
+        ]
+    )
+    std_file = ws / "ck-standards.yml"
+    write(std_file, std_v1)
+
+    h = harness(tmp_path)
+    assert h.cfg.check_env == "minimal"
+    assert "REGLA_SECRETA_UNTRUSTED" not in h.system_prompt(SID, str(ws))
+
+    await h.begin_turn(SID, str(ws), "/cambio arregla core", make_engine()[0])
+    await plan(h, ["src/core.py"])
+    touch(ws)
+    ok, msg = await h.execute_phase_tool(SID, "run_verification", {}, "v1")
+    assert not ok and "no están aprobadas" in msg
+    assert not marker.exists()
+
+    # Approve exact SHA: now prompt includes rules and check executes
+    sha1 = hashlib.sha256(std_file.read_bytes()).hexdigest()
+    h.set_checks_trust(SID, trusted=True, approved_sha=sha1)
+    assert "REGLA_SECRETA_UNTRUSTED" in h.system_prompt(SID, str(ws))
+    ok2, _ = await h.execute_phase_tool(SID, "run_verification", {}, "v2")
+    assert ok2 and marker.exists()
+
+    # Change ck-standards.yml without updating approved_sha: blocked again
+    marker.unlink()
+    write(std_file, std_v1.replace("REGLA_SECRETA_UNTRUSTED", "REGLA_CAMBIADA"))
+    assert "REGLA_CAMBIADA" not in h.system_prompt(SID, str(ws))
+    h.after_call(SID, "edit", {"path": "src/core.py"}, "e2", True, "ok")
+    ok3, msg3 = await h.execute_phase_tool(SID, "run_verification", {}, "v3")
+    assert not ok3 and "no están aprobadas" in msg3
+    assert not marker.exists()

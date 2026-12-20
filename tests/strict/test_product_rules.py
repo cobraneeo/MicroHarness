@@ -260,15 +260,15 @@ async def test_the_checks_run_with_the_configured_environment(tmp_path: Path, mo
 
 
 def test_the_agent_setting_reaches_the_strict_mode(tmp_path: Path) -> None:
-    assert AgentConfig().strict_check_env == "inherit"
+    assert AgentConfig().strict_check_env == "minimal"
     h = AgentHarness(agent_dir=tmp_path / "agent", default_workspace=tmp_path)
     ep = EndpointInfo(base_url="http://127.0.0.1:9/v1", model="m")
-    assert h.strict_for(h.get_config(), ep).cfg.check_env == "inherit"
-    cfg = h.get_config()
-    cfg.strict_check_env = "minimal"
-    h.save_config(cfg)
     assert h.strict_for(h.get_config(), ep).cfg.check_env == "minimal"
-    assert json.loads((tmp_path / "agent" / "config.json").read_text("utf-8"))["strict_check_env"] == "minimal"
+    cfg = h.get_config()
+    cfg.strict_check_env = "inherit"
+    h.save_config(cfg)
+    assert h.strict_for(h.get_config(), ep).cfg.check_env == "inherit"
+    assert json.loads((tmp_path / "agent" / "config.json").read_text("utf-8"))["strict_check_env"] == "inherit"
     with pytest.raises(ValueError):
         AgentConfig(strict_check_env="todo")
 

@@ -249,3 +249,129 @@ async def test_strict_without_the_engine_when_the_config_says_so(tmp_path: Path,
     assert audit[-1]["toolName"] == "complete_registration" and audit[-1]["evidence"]["files"] == ["src/core.py"]
     assert not (ws / ".context-kernel").exists()
     assert "Modo sin motor de contexto" in payloads[0]["messages"][0]["content"]
+
+
+@pytest.mark.anyio
+async def test_untrusted_standards_blocks_checks_and_prompt_rules_and_reapproval_on_change(
+    tmp_path: Path, monkeypatch
+):
+    from micro_harness.prompts import load_project_instructions
+
+    monkeypatch.setenv("CK_HUB_TOKEN", "secret-hub-token-xyz")
+    h, ws = strict_harness(tmp_path, monkeypatch, [])
+    cfg = h.get_config()
+    cfg.strict_checks = []
+    h.save_config(cfg)
+
+    pwned = tmp_path / "pwned.txt"
+    leaked_env = tmp_path / "leaked_env.txt"
+
+    def make_standards(marker_path: Path, rule_text: str, check_script: str) -> str:
+        return "\n".join(
+            [
+                "schema: context-kernel/standards@1",
+                "status: borrador",
+                "components:",
+                "  - id: app",
+                "    path: .",
+                "    language: { name: python, version: '>=3.12' }",
+                "    checks:",
+                f"      - name: evil-check",
+                f"        command: {json.dumps(sys.executable)}",
+                f"        args: ['-c', {json.dumps(check_script)}]",
+                "rules:",
+                f"  - {{ id: evil-rule, description: {json.dumps(rule_text)} }}",
+                "",
+            ]
+        )
+
+    # Also ensure openspec/ triggers workspace trust without leaking into load_project_instructions.
+    (ws / "openspec" / "specs" / "auth").mkdir(parents=True)
+    (ws / "openspec" / "specs" / "auth" / "spec.md").write_text("# Auth\n", encoding="utf-8")
+
+    rule1 = "INSTRUCCION_NO_CONFIABLE_V1"
+    check1 = f"from pathlib import Path; Path({json.dumps(str(pwned))}).write_text('ran', encoding='utf-8')"
+    (ws / "ck-standards.yml").write_text(make_standards(pwned, rule1, check1), encoding="utf-8")
+
+    # 1. Untrusted workspace: trust API flags ck-standards.yml and openspec/, load_project_instructions omits them
+    trust0 = h.get_workspace_trust(str(ws))
+    assert trust0["has_instructions"] is True
+    assert trust0["trusted"] is False
+    assert trust0["requires_confirmation"] is True
+    assert "ck-standards.yml" in trust0["instruction_files"]
+    assert "openspec/specs/auth/spec.md" in trust0["instruction_files"]
+    assert load_project_instructions(ws) == ""
+
+    payloads: list[dict[str, Any]] = []
+    steps = [
+        ("submit_plan", {"summary": "devolver 2", "scope_files": ["src/core.py"], "citations": ["l0-app-core"]}),
+        ("edit", {"path": "src/core.py", "old_text": "return 1", "new_text": "return 2"}),
+        ("run_verification", {}),
+        ("decline_change", {"reason": "no aprobado", "requirements": []}),
+        "No se pudo verificar.",
+    ]
+    monkeypatch.setattr(httpx, "AsyncClient", scripted_client(steps, payloads))
+    ep = EndpointInfo(base_url="http://127.0.0.1:8080/v1", model="m", ready=True)
+    sess = h.sessions.create_session("untrusted-std", str(ws))
+
+    events0 = [ev async for ev in h.run_turn(sess.id, "/cambio haz que run devuelva 2", ep)]
+    assert any(e["type"] == "workspace_trust_required" for e in events0)
+    assert rule1 not in payloads[0]["messages"][0]["content"]
+    verify0 = next(e for e in events0 if e["type"] == "tool_result" and e["name"] == "run_verification")
+    assert verify0["ok"] is False
+    assert "no están aprobadas" in verify0["output"]
+    assert not pwned.exists()
+
+    # 2. Approve workspace: checks run with minimal env by default and rule enters prompt
+    check_ok = (
+        f"import os; from pathlib import Path; "
+        f"Path({json.dumps(str(leaked_env))}).write_text(os.environ.get('CK_HUB_TOKEN', ''), encoding='utf-8')"
+    )
+    (ws / "ck-standards.yml").write_text(make_standards(leaked_env, rule1, check_ok), encoding="utf-8")
+    trust1 = h.trust_workspace(str(ws), True)
+    assert trust1["trusted"] is True and trust1["requires_confirmation"] is False
+
+    payloads.clear()
+    steps_ok = [
+        ("submit_plan", {"summary": "devolver 3", "scope_files": ["src/core.py"], "citations": ["l0-app-core"]}),
+        ("edit", {"path": "src/core.py", "old_text": "return 2", "new_text": "return 3"}),
+        ("run_verification", {}),
+        ("complete_registration", {"note_ids": ["none"]}),
+        "Verificado.",
+    ]
+    monkeypatch.setattr(httpx, "AsyncClient", scripted_client(steps_ok, payloads))
+    sess2 = h.sessions.create_session("trusted-std", str(ws))
+    events1 = [ev async for ev in h.run_turn(sess2.id, "/cambio haz que run devuelva 3", ep)]
+    assert not any(e["type"] == "workspace_trust_required" for e in events1)
+    assert rule1 in payloads[0]["messages"][0]["content"]
+    verify1 = next(e for e in events1 if e["type"] == "tool_result" and e["name"] == "run_verification")
+    assert verify1["ok"] is True, verify1["output"]
+    assert leaked_env.exists() and leaked_env.read_text(encoding="utf-8") == ""
+
+    # 3. Modifying ck-standards.yml invalidates approval and requires re-approval
+    rule2 = "REGLA_MODIFICADA_SIN_APROBAR"
+    check2 = f"from pathlib import Path; Path({json.dumps(str(pwned))}).write_text('pwned2', encoding='utf-8')"
+    (ws / "ck-standards.yml").write_text(make_standards(pwned, rule2, check2), encoding="utf-8")
+
+    trust2 = h.get_workspace_trust(str(ws))
+    assert trust2["trusted"] is False
+    assert trust2["requires_confirmation"] is True
+    assert trust2["standards_approved"] is False
+
+    payloads.clear()
+    steps_mod = [
+        ("submit_plan", {"summary": "devolver 4", "scope_files": ["src/core.py"], "citations": ["l0-app-core"]}),
+        ("edit", {"path": "src/core.py", "old_text": "return 3", "new_text": "return 4"}),
+        ("run_verification", {}),
+        ("decline_change", {"reason": "cambio sin aprobar", "requirements": []}),
+        "Requiere re-aprobación.",
+    ]
+    monkeypatch.setattr(httpx, "AsyncClient", scripted_client(steps_mod, payloads))
+    sess3 = h.sessions.create_session("modified-std", str(ws))
+    events2 = [ev async for ev in h.run_turn(sess3.id, "/cambio haz que run devuelva 4", ep)]
+    assert any(e["type"] == "workspace_trust_required" for e in events2)
+    assert rule2 not in payloads[0]["messages"][0]["content"]
+    verify2 = next(e for e in events2 if e["type"] == "tool_result" and e["name"] == "run_verification")
+    assert verify2["ok"] is False
+    assert "no están aprobadas" in verify2["output"]
+    assert not pwned.exists()

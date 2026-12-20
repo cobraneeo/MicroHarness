@@ -108,6 +108,7 @@ from micro_harness.strict.standards import (
     DEFAULT_STANDARDS_FILE,
     load_standards,
     standards_checks,
+    standards_sha256,
     summarize_standards,
 )
 from micro_harness.strict.verification import (
@@ -163,7 +164,7 @@ class StrictConfig:
     allow_ask_user: bool = False
     # The checks' environment: the service's own («inherit») or only its allowlisted part («minimal»,
     # `verification.minimal_check_env`: no keys or tokens of the service reach the code under test).
-    check_env: CheckEnv = "inherit"
+    check_env: CheckEnv = "minimal"
     standards_file: str = DEFAULT_STANDARDS_FILE
     requirements_dir: str = DEFAULT_REQUIREMENTS_DIR
     chat_specs_file: str = ""
@@ -256,6 +257,8 @@ class _Session:
     grace_used: bool = False
     warned: bool = False
     call_seq: int = 0
+    trusted: bool = False
+    approved_standards_sha: str = ""
 
 
 def _protected_entries(paths: Optional[Sequence[str]], workspace: str) -> list[str]:
@@ -352,6 +355,12 @@ class StrictHarness:
             sess.workspace = workspace
         return sess
 
+    def set_checks_trust(self, session_id: str, *, trusted: bool, approved_sha: str = "") -> None:
+        """Record workspace trust and the approved ``ck-standards.yml`` SHA-256 for *session_id*."""
+        sess = self._session(session_id)
+        sess.trusted = bool(trusted)
+        sess.approved_standards_sha = (approved_sha or "").strip().lower()
+
     def state_for(self, session_id: str) -> Optional[PhaseState]:
         sess = self._sessions.get(session_id)
         return sess.state if sess else None
@@ -443,7 +452,20 @@ class StrictHarness:
         ``turn_mode``: the mode a product chose for this turn (as passed to ``begin_turn``); None, the configured."""
         sess = self._session(session_id, workspace)
         mode = self._turn_mode(turn_mode)
-        parts = [self._policy_text(mode, start_change=turn_mode == "auto"), summarize_standards(self._standards(sess))]
+        standards = self._standards(sess)
+        if standards.kind != "absent" and not (
+            sess.trusted
+            and sess.approved_standards_sha
+            and sess.approved_standards_sha == standards_sha256(standards.path)
+        ):
+            standards_text = (
+                "## Perfil técnico\n"
+                "El workspace no es de confianza o su perfil técnico ha cambiado: se omiten las reglas y "
+                "comprobaciones de `ck-standards.yml` hasta que una persona lo apruebe."
+            )
+        else:
+            standards_text = summarize_standards(standards)
+        parts = [self._policy_text(mode, start_change=turn_mode == "auto"), standards_text]
         if mode != "consulta":
             parts.append(summarize_requirements(self._requirements(sess)))
         return "\n\n".join(p for p in parts if p)
@@ -558,8 +580,12 @@ class StrictHarness:
         sess = self._session(session_id, workspace)
         # The question the previous turn asked the person (`ask_user`): this turn's request is its answer.
         answering = sess.state.awaiting_user
+        prev_workspace = sess.workspace
+        keep = {"state", "call_seq"}
+        if not prev_workspace or prev_workspace == workspace:
+            keep.update({"trusted", "approved_standards_sha"})
         fresh = _Session(workspace=workspace, state=sess.state)
-        sess.__dict__.update({k: v for k, v in fresh.__dict__.items() if k not in ("state", "call_seq")})
+        sess.__dict__.update({k: v for k, v in fresh.__dict__.items() if k not in keep})
         mode = self._turn_mode(turn_mode)
         sess.state.reset(self._initial_state(mode))
         sess.product_protected = _protected_entries(protected_paths, workspace)
@@ -1386,7 +1412,8 @@ class StrictHarness:
             return False, "La consulta de solo lectura no requiere verificación."
         if st.phase != "execute":
             return False, f'No se puede verificar desde la fase "{st.phase}".'
-        standards = self._standards(sess)
+        standards = load_standards(sess.workspace, self.cfg.standards_file)
+        sess.standards = standards
         if standards.kind == "invalid":
             record_verification_result(st, False)
             return False, self._failed(
@@ -1395,6 +1422,17 @@ class StrictHarness:
                 f"Verificación imposible: el perfil técnico `{standards.path}` no es válido ({standards.error}). Debe "
                 "corregirlo una persona.",
             )
+        profile_checks = standards_checks(standards)
+        if profile_checks:
+            sha = standards_sha256(standards.path)
+            if not (sess.trusted and sha and sess.approved_standards_sha == sha):
+                record_verification_result(st, False)
+                return False, self._failed(
+                    sess,
+                    call_id,
+                    "Las comprobaciones de ck-standards.yml no están aprobadas en este equipo: "
+                    "revísalas y apruébalas. No se ha ejecutado ninguna.",
+                )
         baseline = sess.baseline
         try:
             before = snapshot_workspace(sess.workspace)
@@ -1420,7 +1458,7 @@ class StrictHarness:
         if prepared:
             record_verification_result(st, False)
             return False, self._failed(sess, call_id, f"Verificación fallida: {prepared}")
-        checks = [*self.cfg.checks, *standards_checks(standards)]
+        checks = [*self.cfg.checks, *profile_checks]
         env = minimal_check_env(os.environ) if self.cfg.check_env == "minimal" else None
         report = await run_verification(checks, sess.workspace, abort_event, env, sess.check_command)
         # Outside every project there is nothing to verify with: the change passes, pending human review.
