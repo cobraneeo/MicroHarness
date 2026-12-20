@@ -97,6 +97,24 @@ def test_remote_pages_cannot_use_local_only_routes(tmp_path: Path):
     assert local.post("/api/ck/hub/api/projects", json={"repo_path": "C:/x"}).status_code == 200
 
 
+def test_remote_pages_cannot_trigger_ingest_with_llm(tmp_path: Path):
+    remote, seen, _ = make_client(tmp_path, base_url="http://my-pc.local")
+    res = remote.post("/api/ck/hub/api/projects/pagos/ingest", json={"llm": True})
+    assert res.status_code == 403 and "este equipo" in res.json()["error"]
+    assert not seen
+
+    bad = remote.post("/api/ck/hub/api/projects/pagos/ingest", content="{bad", headers={"content-type": "application/json"})
+    assert bad.status_code == 400
+    assert not seen
+
+    ok_remote = remote.post("/api/ck/hub/api/projects/pagos/ingest", json={"llm": False})
+    assert ok_remote.status_code == 200 and seen[-1].url.path == "/api/projects/pagos/ingest"
+
+    local, seen_local, _ = make_client(tmp_path)
+    ok_local = local.post("/api/ck/hub/api/projects/pagos/ingest", json={"llm": True})
+    assert ok_local.status_code == 200 and seen_local[-1].url.path == "/api/projects/pagos/ingest"
+
+
 def test_info_reports_the_hub_and_the_session(tmp_path: Path):
     client, _, _ = make_client(tmp_path, confidential=True)
     info = client.get("/api/ck/info").json()
